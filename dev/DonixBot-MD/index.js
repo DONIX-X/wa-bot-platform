@@ -1,0 +1,529 @@
+/**
+ * Donix Bot - A WhatsApp Bot
+ * Copyright (c) 2024 DONIX
+ * 
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the MIT License.
+ * 
+ * Credits:
+ * - Baileys Library by @adiwajshing
+ * - Pair Code implementation inspired by TechGod143 & DGXEON
+ */
+require('node:dns').setDefaultResultOrder('ipv4first')
+require('./settings')
+const { Boom } = require('@hapi/boom')
+const fs = require('fs')
+const chalk = require('chalk')
+const path = require('path')
+const axios = require('axios')
+const { handleMessages, handleGroupParticipantUpdate, handleStatus } = require('./main');
+const PhoneNumber = require('awesome-phonenumber')
+const { imageToWebp, videoToWebp, writeExifImg, writeExifVid } = require('./lib/exif')
+const { smsg, isUrl, generateMessageTag, getBuffer, getSizeMedia, fetch, await, sleep, reSize } = require('./lib/myfunc')
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    generateForwardMessageContent,
+    prepareWAMessageMedia,
+    generateWAMessageFromContent,
+    generateMessageID,
+    downloadContentFromMessage,
+    jidDecode,
+    proto,
+    jidNormalizedUser,
+    makeCacheableSignalKeyStore,
+    delay
+} = require("@whiskeysockets/baileys")
+const NodeCache = require("node-cache")
+// Using a lightweight persisted store instead of makeInMemoryStore (compat across versions)
+const pino = require("pino")
+const readline = require("readline")
+const { parsePhoneNumber } = require("libphonenumber-js")
+const { PHONENUMBER_MCC } = require('@whiskeysockets/baileys/lib/Utils/generics')
+const { rmSync, existsSync } = require('fs')
+const { join } = require('path')
+
+// Import lightweight store
+const store = require('./lib/lightweight_store')
+const { getInstancePaths, ensureInstanceDirectories, assertSafeInstancePaths } = require('./lib/instancePaths')
+const { lifecycle } = require('./lib/gracefulLifecycle')
+const { createLocalIpcServer } = require('./lib/localIpc')
+
+const instancePaths = assertSafeInstancePaths(ensureInstanceDirectories())
+
+// Initialize store
+store.readFromFile()
+const settings = require('./settings')
+const { getStartupNotifyConfig } = require('./commands/startmsg')
+const pairingSession = require('./lib/pairingSession')
+const { restorePairingSessions, setPairingSessionSocketConfigurer } = pairingSession
+const attachPairingSessionHandlers = require('./lib/pairingSessionHandlers')
+lifecycle.trackTimer(setInterval(() => store.writeToFile(), settings.storeWriteInterval || 30000))
+lifecycle.trackFlusher(() => store.writeToFile(instancePaths.storeFile))
+
+// Memory optimization - Force garbage collection if available
+lifecycle.trackTimer(setInterval(() => {
+    if (global.gc) {
+        global.gc()
+        console.log('🧹 Garbage collection completed')
+    }
+}, 5 * 60_000)) // every 5 minutes
+
+// Memory monitoring warns without forcing a restart on constrained devices.
+lifecycle.trackTimer(setInterval(() => {
+    const used = process.memoryUsage().rss / 1024 / 1024
+    if (used > 400 && !highMemoryWarningShown) {
+        highMemoryWarningShown = true
+        const { heapUsed, external } = process.memoryUsage()
+        console.warn(`⚠️ High memory use: RSS ${Math.round(used)} MB, heap ${Math.round(heapUsed / 1024 / 1024)} MB, external ${Math.round(external / 1024 / 1024)} MB. Bot will stay online.`)
+    } else if (used <= 400) {
+        highMemoryWarningShown = false
+    }
+}, 60_000)) // check once per minute
+
+let phoneNumber = process.env.PHONE_NUMBER || settings.ownerNumber || ""
+const ownerFile = path.join(instancePaths.dataDir, 'owner.json')
+let owner = process.env.OWNER_NUMBER || ''
+if (!owner && fs.existsSync(ownerFile)) {
+    const storedOwner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'))
+    owner = Array.isArray(storedOwner) ? storedOwner[0] : storedOwner
+}
+if (!owner) owner = settings.ownerNumber || ''
+
+global.botname = "Donix Bot MD"
+global.themeemoji = "•"
+const argv = process.argv.slice(2)
+const pairingCode = argv.includes("--pairing-code") || process.env.PAIRING_CODE === 'true' || process.env.USE_PAIRING_CODE === 'true'
+const useMobile = argv.includes("--mobile")
+
+// Only create readline interface if we're in an interactive environment
+const rl = process.stdin.isTTY ? readline.createInterface({ input: process.stdin, output: process.stdout }) : null
+const question = (text) => {
+    if (rl && !rl.closed) {
+        return new Promise((resolve) => rl.question(text, resolve))
+    }
+
+    // In non-interactive or already-closed environments, fall back to env/settings value
+    return Promise.resolve(process.env.PHONE_NUMBER || settings.ownerNumber || phoneNumber || '')
+}
+
+let reconnectInProgress = false
+let highMemoryWarningShown = false
+let currentSocket = null
+
+setPairingSessionSocketConfigurer(sock => {
+    attachPairingSessionHandlers(sock, {
+        handleMessages,
+        handleGroupParticipantUpdate,
+        handleStatus,
+        store,
+        NodeCache
+    });
+});
+
+async function startXeonBotInc() {
+    try {
+        let { version, isLatest } = await fetchLatestBaileysVersion()
+        const { state, saveCreds } = await useMultiFileAuthState(instancePaths.sessionDir)
+        const msgRetryCounterCache = new NodeCache()
+
+        const XeonBotInc = makeWASocket({
+            version,
+            logger: pino({ level: 'silent' }),
+            printQRInTerminal: !pairingCode,
+            browser: ["Ubuntu", "Chrome", "20.0.04"],
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "fatal" }).child({ level: "fatal" })),
+            },
+            markOnlineOnConnect: true,
+            generateHighQualityLinkPreview: true,
+            syncFullHistory: false,
+            getMessage: async (key) => {
+                let jid = jidNormalizedUser(key.remoteJid)
+                let msg = await store.loadMessage(jid, key.id)
+                return msg?.message || ""
+            },
+            msgRetryCounterCache,
+            defaultQueryTimeoutMs: 30000,
+            connectTimeoutMs: 20000,
+            keepAliveIntervalMs: 5000,
+        })
+        lifecycle.trackSocket(XeonBotInc)
+        currentSocket = XeonBotInc
+
+        // Save credentials when they update
+        XeonBotInc.ev.on('creds.update', saveCreds)
+
+    store.bind(XeonBotInc.ev)
+
+    // Message handling
+    XeonBotInc.ev.on('messages.upsert', async chatUpdate => {
+        try {
+            const mek = chatUpdate.messages[0]
+            if (!mek.message) return
+            mek.message = (Object.keys(mek.message)[0] === 'ephemeralMessage') ? mek.message.ephemeralMessage.message : mek.message
+            if (mek.key && mek.key.remoteJid === 'status@broadcast') {
+                await handleStatus(XeonBotInc, chatUpdate);
+                return;
+            }
+            // In private mode, only block non-group messages (allow groups for moderation)
+            // Note: XeonBotInc.public is not synced, so we check mode in main.js instead
+            // This check is kept for backward compatibility but mainly blocks DMs
+            if (!XeonBotInc.public && !mek.key.fromMe && chatUpdate.type === 'notify') {
+                const isGroup = mek.key?.remoteJid?.endsWith('@g.us')
+                if (!isGroup) return // Block DMs in private mode, but allow group messages
+            }
+            if (mek.key.id.startsWith('BAE5') && mek.key.id.length === 16) return
+
+            // Clear message retry cache to prevent memory bloat
+            if (XeonBotInc?.msgRetryCounterCache) {
+                XeonBotInc.msgRetryCounterCache.flushAll()
+            }
+
+            try {
+                await handleMessages(XeonBotInc, chatUpdate, true)
+            } catch (err) {
+                console.error("Error in handleMessages:", err)
+                // Only try to send error message if we have a valid chatId
+                if (mek.key && mek.key.remoteJid) {
+                    await XeonBotInc.sendMessage(mek.key.remoteJid, {
+                        text: '❌ An error occurred while processing your message.',
+                        contextInfo: {
+                            forwardingScore: 1,
+                            isForwarded: true,
+                            }
+                    }).catch(console.error);
+                }
+            }
+        } catch (err) {
+            console.error("Error in messages.upsert:", err)
+        }
+    })
+
+    // Add these event handlers for better functionality
+    XeonBotInc.decodeJid = (jid) => {
+        if (!jid) return jid
+        if (/:\d+@/gi.test(jid)) {
+            let decode = jidDecode(jid) || {}
+            return decode.user && decode.server && decode.user + '@' + decode.server || jid
+        } else return jid
+    }
+
+    XeonBotInc.ev.on('contacts.update', update => {
+        for (let contact of update) {
+            let id = XeonBotInc.decodeJid(contact.id)
+            if (store && store.contacts) store.contacts[id] = { id, name: contact.notify }
+        }
+    })
+
+    XeonBotInc.getName = (jid, withoutContact = false) => {
+        id = XeonBotInc.decodeJid(jid)
+        withoutContact = XeonBotInc.withoutContact || withoutContact
+        let v
+        if (id.endsWith("@g.us")) return new Promise(async (resolve) => {
+            v = store.contacts[id] || {}
+            if (!(v.name || v.subject)) v = XeonBotInc.groupMetadata(id) || {}
+            resolve(v.name || v.subject || PhoneNumber('+' + id.replace('@s.whatsapp.net', '')).getNumber('international'))
+        })
+        else v = id === '0@s.whatsapp.net' ? {
+            id,
+            name: 'WhatsApp'
+        } : id === XeonBotInc.decodeJid(XeonBotInc.user.id) ?
+            XeonBotInc.user :
+            (store.contacts[id] || {})
+        return (withoutContact ? '' : v.name) || v.subject || v.verifiedName || PhoneNumber('+' + jid.replace('@s.whatsapp.net', '')).getNumber('international')
+    }
+
+    XeonBotInc.public = true
+
+    XeonBotInc.serializeM = (m) => smsg(XeonBotInc, m, store)
+
+    // Handle pairing code
+    if (pairingCode && !XeonBotInc.authState.creds.registered) {
+        if (useMobile) throw new Error('Cannot use pairing code with mobile api')
+
+        let phoneNumber
+        if (!!global.phoneNumber) {
+            phoneNumber = global.phoneNumber
+        } else if (process.env.PHONE_NUMBER) {
+            phoneNumber = process.env.PHONE_NUMBER
+        } else {
+            phoneNumber = await question(chalk.bgBlack(chalk.greenBright(`Please type your WhatsApp number 😍\nFormat: 6281376552730 (without + or spaces) : `)))
+        }
+
+        // Clean the phone number - remove any non-digit characters
+        phoneNumber = String(phoneNumber || '').replace(/[^0-9]/g, '')
+
+        if (!phoneNumber) {
+            console.log(chalk.red('Phone number is required to generate a pairing code.'))
+            process.exit(1)
+        }
+
+        // Validate the phone number using awesome-phonenumber
+        const pn = require('awesome-phonenumber');
+        if (!pn('+' + phoneNumber).isValid()) {
+            console.log(chalk.red('Invalid phone number. Please enter your full international number (e.g., 15551234567 for US, 447911123456 for UK, etc.) without + or spaces.'));
+            process.exit(1);
+        }
+
+        setTimeout(async () => {
+            try {
+                let code = await XeonBotInc.requestPairingCode(phoneNumber)
+                code = code?.match(/.{1,4}/g)?.join("-") || code
+                console.log(chalk.black(chalk.bgGreen(`Your Pairing Code : `)), chalk.black(chalk.white(code)))
+                console.log(chalk.yellow(`\nPlease enter this code in your WhatsApp app:\n1. Open WhatsApp\n2. Go to Settings > Linked Devices\n3. Tap "Link a Device"\n4. Enter the code shown above`))
+            } catch (error) {
+                console.error('Error requesting pairing code:', error)
+                console.log(chalk.red('Failed to get pairing code. Please check your phone number and try again.'))
+            }
+        }, 3000)
+    }
+
+    // Connection handling
+    XeonBotInc.ev.on('connection.update', async (s) => {
+        const { connection, lastDisconnect, qr } = s
+        
+        if (qr) {
+            console.log(chalk.yellow('📱 QR Code generated. Please scan with WhatsApp.'))
+        }
+        
+        if (connection === 'connecting') {
+            console.log(chalk.yellow('🔄 Connecting to WhatsApp...'))
+        }
+        
+        if (connection == "open") {
+            console.log(chalk.magenta(` `))
+            console.log(chalk.yellow(`🌿Connected to => ` + JSON.stringify(XeonBotInc.user, null, 2)))
+
+            try {
+                const botNumber = XeonBotInc.user.id.split(':')[0] + '@s.whatsapp.net';
+                const startupConfig = getStartupNotifyConfig();
+                const notifyChatId = startupConfig.enabled && startupConfig.chatId
+                    ? startupConfig.chatId
+                    : botNumber;
+                if (notifyChatId) {
+                    await XeonBotInc.sendMessage(notifyChatId, {
+                        text: `🤖 𝐁𝐨𝐭 𝐂𝐨𝐧𝐧𝐞𝐜𝐭𝐞𝐝 𝐒𝐮𝐜𝐜𝐞𝐬𝐬𝐟𝐮𝐥𝐥𝐲!\n\n⏰ 𝐓𝐢𝐦𝐞: ${new Date().toLocaleString()}\n✅ 𝐒𝐭𝐚𝐭𝐮𝐬: 𝐎𝐧𝐥𝐢𝐧𝐞 𝐚𝐧𝐝 𝐑𝐞𝐚𝐝𝐲!\n\n📢 𝐉𝐨𝐢𝐧 𝐨𝐮𝐫 𝐖𝐡𝐚𝐭𝐬𝐀𝐩𝐩 𝐜𝐡𝐚𝐧𝐧𝐞𝐥:\n${settings.channelLink}`,
+                        contextInfo: {
+                            forwardingScore: 1,
+                            isForwarded: true,
+                        }
+                    }, { getUrlInfo: async () => undefined });
+                }
+            } catch (error) {
+                console.error('Error sending connection message:', error.message)
+            }
+
+            await delay(1999)
+            console.log(chalk.yellow(`\n\n                  ${chalk.bold.green(`[ ${global.botname || 'Donix Bot MD'} ]`)}\n\n`))
+            console.log(chalk.green(`< ================================================== >`))
+            console.log(chalk.magenta(`\n${global.themeemoji || '•'} OWNER: DONIX`))
+            console.log(chalk.magenta(`${global.themeemoji || '•'} GITHUB: DONIX-X`))
+            console.log(chalk.magenta(`${global.themeemoji || '•'} WA NUMBER: ${owner}`))
+            console.log(chalk.magenta(`${global.themeemoji || '•'} OWNER: DONIX`))
+            console.log(chalk.green(`${global.themeemoji || '•'} 🤖 Bot Connected Successfully! ✅`))
+            console.log(`Bot Version: ${settings.version}`)
+        }
+        
+        if (connection === 'close') {
+            const shouldReconnect = (lastDisconnect?.error)?.output?.statusCode !== DisconnectReason.loggedOut
+            const statusCode = lastDisconnect?.error?.output?.statusCode
+            const isConflict = statusCode === DisconnectReason.connectionReplaced ||
+                String(lastDisconnect?.error || '').toLowerCase().includes('conflict')
+            
+            console.log(chalk.red(`Connection closed due to ${lastDisconnect?.error}, reconnecting ${shouldReconnect}`))
+
+            if (isConflict) {
+                console.error(chalk.red('WhatsApp session conflict detected. Another instance is already connected to this WhatsApp account.'))
+                console.warn(chalk.yellow(`Stop the other instance using this account before starting session ${instancePaths.instanceId || 'standalone'}.`))
+                console.warn(chalk.yellow('Pairing code: npm start | QR code: npm run start:qr'))
+                return
+            }
+            
+            if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+                try {
+                    if (!instancePaths.managed) {
+                        rmSync(instancePaths.sessionDir, { recursive: true, force: true })
+                        console.log(chalk.yellow('Session folder removed. Please re-authenticate.'))
+                    } else {
+                        console.warn(chalk.yellow('Managed instance logged out. Authentication files were preserved; re-authenticate explicitly.'))
+                    }
+                } catch (error) {
+                    console.error('Error deleting session:', error)
+                }
+                console.log(chalk.red('Session logged out. Please re-authenticate.'))
+            }
+            
+            if (shouldReconnect) {
+                if (reconnectInProgress) return
+                reconnectInProgress = true
+                console.log(chalk.yellow('Reconnecting...'))
+                try {
+                    await delay(5000)
+                    await XeonBotInc.ws?.close()
+                    await startXeonBotInc()
+                } finally {
+                    reconnectInProgress = false
+                }
+            }
+        }
+    })
+
+    // Track recently-notified callers to avoid spamming messages
+    const antiCallNotified = new Set();
+
+    // Anticall handler: block callers when enabled
+    XeonBotInc.ev.on('call', async (calls) => {
+        try {
+            const { readState: readAnticallState } = require('./commands/anticall');
+            const state = readAnticallState();
+            if (!state.enabled) return;
+            for (const call of calls) {
+                const callerJid = call.from || call.peerJid || call.chatId;
+                if (!callerJid) continue;
+                try {
+                    // First: attempt to reject the call if supported
+                    try {
+                        if (typeof XeonBotInc.rejectCall === 'function' && call.id) {
+                            await XeonBotInc.rejectCall(call.id, callerJid);
+                        } else if (typeof XeonBotInc.sendCallOfferAck === 'function' && call.id) {
+                            await XeonBotInc.sendCallOfferAck(call.id, callerJid, 'reject');
+                        }
+                    } catch {}
+
+                    // Notify the caller only once within a short window
+                    if (!antiCallNotified.has(callerJid)) {
+                        antiCallNotified.add(callerJid);
+                        setTimeout(() => antiCallNotified.delete(callerJid), 60000);
+                        await XeonBotInc.sendMessage(callerJid, { text: '📵 Anticall is enabled. Your call was rejected and you will be blocked.' });
+                    }
+                } catch {}
+                // Then: block after a short delay to ensure rejection and message are processed
+                setTimeout(async () => {
+                    try { await XeonBotInc.updateBlockStatus(callerJid, 'block'); } catch {}
+                }, 800);
+            }
+        } catch (e) {
+            // ignore
+        }
+    });
+
+    XeonBotInc.ev.on('group-participants.update', async (update) => {
+        await handleGroupParticipantUpdate(XeonBotInc, update);
+    });
+
+    XeonBotInc.ev.on('messages.upsert', async (m) => {
+        if (m.messages[0].key && m.messages[0].key.remoteJid === 'status@broadcast') {
+            await handleStatus(XeonBotInc, m);
+        }
+    });
+
+    XeonBotInc.ev.on('status.update', async (status) => {
+        await handleStatus(XeonBotInc, status);
+    });
+
+    XeonBotInc.ev.on('messages.reaction', async (status) => {
+        await handleStatus(XeonBotInc, status);
+    });
+
+    restorePairingSessions().catch(error => {
+        console.error('[pair] Failed to restore companion sessions:', error);
+    });
+
+    return XeonBotInc
+    } catch (error) {
+        console.error('Error in startXeonBotInc:', error)
+        if (lifecycle.shuttingDown) return
+        await delay(5000)
+        if (lifecycle.shuttingDown) return
+        startXeonBotInc()
+    }
+}
+
+
+// Start the bot with error handling
+startXeonBotInc().catch(error => {
+    console.error('Fatal error:', error)
+    process.exit(1)
+})
+process.on('uncaughtException', (err) => {
+    console.error('Uncaught Exception:', err)
+    shutdown('uncaughtException').catch(() => process.exit(1))
+})
+
+process.on('unhandledRejection', (err) => {
+    console.error('Unhandled Rejection:', err)
+    shutdown('unhandledRejection').catch(() => process.exit(1))
+})
+
+let ipcServer = null
+if (process.env.WA_BOT_IPC_ENABLED === 'true') {
+    if (!instancePaths.managed) {
+        console.error('IPC bridge requires managed instance mode.')
+        process.exitCode = 1
+    } else {
+        const ipcPort = Number.parseInt(process.env.WA_BOT_IPC_PORT || '0', 10)
+        if (!Number.isInteger(ipcPort) || ipcPort < 1 || ipcPort > 65535) {
+            console.error('WA_BOT_IPC_PORT must be a valid port.')
+            process.exitCode = 1
+        } else {
+            ipcServer = createLocalIpcServer({
+                secret: process.env.IPC_SECRET,
+                port: ipcPort,
+                host: '127.0.0.1',
+                statusProvider: async () => ({
+                    instanceId: instancePaths.instanceId,
+                    connected: Boolean(currentSocket?.user),
+                    jidMasked: currentSocket?.user?.id
+                        ? `${String(currentSocket.user.id).slice(-4).padStart(String(currentSocket.user.id).length, '*')}`
+                        : null,
+                    uptimeSeconds: process.uptime(),
+                }),
+                pairRequester: async phoneNumber => {
+                    if (!currentSocket?.requestPairingCode) {
+                        throw new Error('WhatsApp socket is not ready for pairing.')
+                    }
+                    if (!currentSocket.authState?.creds?.registered) {
+                        const code = await currentSocket.requestPairingCode(phoneNumber)
+                        return { code: code?.match(/.{1,4}/g)?.join('-') || code }
+                    }
+                    throw new Error('This instance is already paired.')
+                },
+                pairStatusProvider: async () => ({
+                    instanceId: instancePaths.instanceId,
+                    active: Boolean(currentSocket && !currentSocket.authState?.creds?.registered),
+                    livePairingSupported: true,
+                    maskedPhone: null,
+                }),
+            })
+            lifecycle.trackSocket(ipcServer)
+        }
+    }
+}
+
+let shutdownStarted = false
+async function shutdown(signal) {
+    if (shutdownStarted) return
+    shutdownStarted = true
+    await lifecycle.shutdown(signal)
+    if (ipcServer) {
+        await new Promise(resolve => ipcServer.close(resolve))
+    }
+    process.exit(0)
+}
+
+process.once('SIGTERM', () => shutdown('SIGTERM'))
+process.once('SIGINT', () => shutdown('SIGINT'))
+
+if (process.argv.includes('--watch')) {
+    let file = require.resolve(__filename)
+    fs.watchFile(file, () => {
+        fs.unwatchFile(file)
+        console.log(chalk.redBright(`Update ${__filename}`))
+        delete require.cache[file]
+        require(file)
+    })
+}

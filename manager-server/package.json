@@ -1,0 +1,23 @@
+{
+  "name": "wa-bot-manager-server",
+  "version": "0.3.0",
+  "description": "Lightweight multi-user (max 5) Express + SQLite manager backend for WA BOT on Honor 7X (Termux + PM2)",
+  "main": "src/app.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node --max-old-space-size=192 src/app.js",
+    "start:dev": "node --watch src/app.js",
+    "test": "node --test tests/*.test.js",
+    "hash-password": "node -e \"const crypto = require('node:crypto'); const pw = process.argv[1]; if (!pw) { console.error('Usage: npm run hash-password -- <password>'); process.exit(1); } const salt = crypto.randomBytes(16).toString('hex'); const hash = crypto.scryptSync(pw, salt, 64).toString('hex'); console.log('scrypt$' + salt + '$' + hash);\""
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0"
+  },
+  "license": "ISC"
+}
